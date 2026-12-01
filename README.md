@@ -3,19 +3,30 @@
 <img width="2007" height="512" alt="logo" src="docs/images/logo.png" />
 
 Reciprocal-space 3D processing for single-crystal X-ray diffuse scattering
-measured as a rotation scan on a flat area detector and processed in
-[CrysAlisPro](https://rigaku.com/products/crystallography/x-ray-diffraction/crysalispro).
+measured as a rotation scan on a flat area detector. rspace3d works with
+experiments processed in
+[CrysAlisPro](https://rigaku.com/products/crystallography/x-ray-diffraction/crysalispro)
+and with Bruker APEX data collections (`.sfrm` frames, for example from a
+PHOTON II detector on a kappa goniometer).
 
-rspace3d turns a CrysAlisPro experiment into a 3D volume on a regular
-(h, k, l) grid, cleans it with symmetry averaging and outlier rejection, and
-lets you inspect it. It builds the volume directly from the raw detector
-frames: the UB matrix comes from CrysAlisPro's `_cracker.par`, the detector
-geometry, the rotation axis and the crystal orientation are fitted to
-CrysAlisPro's peak-hunt table (`_peakhunt.tabbin`), and every pixel of every
-frame is then mapped to (h, k, l) and accumulated on the GPU. A full scan is
-reconstructed in about half a minute, whereas assembling the same volume from
-CrysAlisPro's `dc unwarp` layers takes hours. Volumes built from `dc unwarp`
-layers are supported as well.
+rspace3d turns a CrysAlisPro experiment or the runs of a Bruker data
+collection into a 3D volume on a regular (h, k, l) grid, cleans it with
+symmetry averaging and outlier rejection, and lets you inspect it. It builds
+the volume directly from the raw detector frames: every pixel of every frame
+is mapped to (h, k, l) and accumulated on the GPU.
+
+- **CrysAlisPro** (`.cbf` frames): the UB matrix comes from CrysAlisPro's
+  `_cracker.par`, and the detector geometry, the rotation axis and the crystal
+  orientation are fitted to CrysAlisPro's peak-hunt table (`_peakhunt.tabbin`).
+- **Bruker** (`.sfrm` frames, new in 2.13.0): the scan angles, the exposure
+  time and the detector geometry come from the frame headers, and the
+  orientation comes from a `.p4p` file or from the CrysAlisPro `.par` of the
+  imported frames. All runs go into one volume. The detector geometry can also
+  come from the `ADPAR` and `ADCOR` rows of a `.p4p` file.
+
+A full scan is reconstructed in about half a minute, whereas assembling the
+same volume from CrysAlisPro's `dc unwarp` layers takes hours. Volumes built
+from `dc unwarp` layers are supported as well.
 
 [Video tutorial: how to use rspace3d](https://www.youtube.com/watch?v=4owzi-PtRVA)
 
@@ -55,7 +66,8 @@ layers are supported as well.
 - **Route A, reconstruction from the raw frames** (`rspace3d.rawrecon`; GUI
   `rspace3d-reconstruct`). Inputs are the raw `.cbf` frames, the
   `<exp>_cracker.par` and the `<exp>_peakhunt.tabbin` of the experiment. No
-  `dc unwarp` step is needed.
+  `dc unwarp` step is needed. For Bruker data, the inputs are the `.sfrm`
+  frames and a `.p4p` file (or the CrysAlisPro `.par` of the imported frames).
 - **Route B, assembly of CrysAlisPro `dc unwarp` layers** (`.img` files; GUI
   `rspace3d-builder`, command line `rspace3d-process`).
 
