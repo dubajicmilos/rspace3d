@@ -1,0 +1,2 @@
+# Detector frames are binary: git must not change their line endings
+*.sfrm binary

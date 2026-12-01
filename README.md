@@ -21,6 +21,18 @@ layers are supported as well.
 
 <img width="1297" alt="The viewer and the 3D view with the same volume" src="docs/images/viewer_gui.png" />
 
+## Updates
+
+| Version | Date | What is new |
+|---|---|---|
+| 2.13.0 | 2026-12-01 | Reconstruction from Bruker `.sfrm` frames (APEX, PHOTON II, kappa goniometer). All runs go into one volume. The orientation comes from a `.p4p` file or a CrysAlisPro `.par`. The detector geometry comes from the frame headers or from a `.p4p` file. |
+| 2.12.0 | 2026-11-23 | Select frames by number, for example `1-369, 901-1289`. Choose the 4-fold axis (a, b or c) for 4/m and 4/mmm. |
+| 2.11.0 | 2026-11-12 | Correction of the rotation axis from the peak table (a second fit). |
+| 2.10.0 | 2026-11-12 | 3D view on the graphics card, in a new window. |
+| 2.9.0 | 2026-11-12 | New window design with pages, one style and built-in help. |
+| 2.8.0 | 2026-11-11 | Clear option names. The noise limit is the standard averaging for raw frames. |
+| 2.7.0 | 2026-11-08 | Simpler windows with an Advanced tab and a standard averaging. |
+
 ## Contents
 
 - [Two routes to a volume](#two-routes-to-a-volume)
@@ -179,6 +191,23 @@ Notes on file discovery:
 - The CBF headers must carry `Angle_increment` and `Phi` (standard in miniCBF).
   The scan may be a phi or an omega scan: the rotation axis and its sense are
   fitted from the peak table, and the header angle is used only as a datum.
+
+Bruker frames (new in 2.13.0): a folder of Bruker APEX frames `<stem>_<run>_<frame>.sfrm`
+(PHOTON II, kappa goniometer) needs an orientation file instead of the peak
+table: a `.p4p` or `.spin` file (ORT rows) or the CrysAlisPro `.par` of the
+imported frames. Angles and exposure come from the frame headers; the detector
+geometry comes from the frame headers or, if you select it, from the `ADPAR`
+and `ADCOR` rows of a `.p4p` (for example the geometry that SAINT refined).
+All selected runs go into one volume:
+
+```bash
+python -m rspace3d.rawrecon.bruker FOLDER --orient x.p4p --runs 14-24 \
+    --range 8 --step 0.025 --substeps 4 --out vol.h5      # --geometry p4p
+```
+
+The GUI opens such a folder in Bruker mode. Section 13 of
+[`rspace3d/rawrecon/README.md`](rspace3d/rawrecon/README.md) gives the
+conventions, the options and the validation.
 
 ### Using the GUI
 

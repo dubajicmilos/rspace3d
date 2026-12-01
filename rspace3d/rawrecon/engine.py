@@ -389,6 +389,141 @@ def reconstruct_volume(frames, phis, UB, R0, detector, *, phi0,
                      list(zip(ssum, scount, ssq)))
 
 
+# ---------------------------------------------------------------- several runs
+@dataclass
+class RunSpec:
+    """One rotation run of a dataset with several runs (`reconstruct_runs`).
+
+    frames : frame keys for `read_fn`, in scan order. Each frame is read one time.
+    angles : for each frame, the rotation angles (deg) at which the frame is
+        deposited (a sequence, or one number). Several angles spread one frame
+        over its rotation width (sub-angle deposition).
+    detector : object with .shape (ny, nx), .wavelength and
+        .scattering_vectors(px), px = (column, row) of the images of `read_fn`.
+    R0, phi0, osc_axis, sense : orientation of the run, as in
+        `reconstruct_volume`: R_n = R(osc_axis, sense (phi - phi0)) R0.
+    corrections : per-pixel factors (Npix,) in the pixel order of the engine, or None.
+    offset : value subtracted from each raw count (a dark level).
+    gain : factor for each count (for example 1 / exposure time).
+    hot : raw counts at or above it are not used. None keeps all.
+    mask_zero : True: a pixel with the raw count 0 is not used.
+
+    The pixel value is (r - offset) gain g, with g from `corrections`, and its
+    variance term is max(r, 1) (gain g)^2, as with `frame_fn` in the engine.
+    """
+    frames: list
+    angles: list
+    detector: Any
+    R0: np.ndarray
+    phi0: float = 0.0
+    osc_axis: tuple = (0, 1, 0)
+    sense: int = 1
+    corrections: Any = None
+    offset: float = 0.0
+    gain: float = 1.0
+    hot: float | None = None
+    mask_zero: bool = False
+
+
+def reconstruct_runs(runs, UB, *, ranges=((-6.0, 6.0), (-6.0, 6.0), (-6.0, 6.0)),
+                     step=0.025, bins=(1, 1, 1), read_fn=None, use_gpu=True, device=0,
+                     prefetch=4, progress_callback=None, cancelled=None) -> Volume:
+    """Several rotation runs (`RunSpec`) into one volume.
+
+    All runs go into one accumulator (float64 sum, pixel count, float64 sum of
+    the variance terms), on the GPU if `use_gpu` and CuPy are available, else on
+    the CPU. Each run has its own detector, orientation and rotation axis. The
+    voxel value is the mean of all pixel deposits, as in `reconstruct_volume`.
+    `progress_callback(i, n)` and `cancelled()` are called once per frame.
+    """
+    runs = list(runs)
+    if not runs:
+        raise ValueError("at least one run is required")
+    wavelengths = sorted({float(run.detector.wavelength) for run in runs})
+    if len(wavelengths) != 1:
+        raise ValueError(f"the runs have different wavelengths: {wavelengths}")
+    for run in runs:
+        if len(run.frames) != len(run.angles):
+            raise ValueError(f"frames length {len(run.frames)} != angles length "
+                             f"{len(run.angles)}")
+    read_fn = read_fn or _default_read_fn()
+    gpu = use_gpu and has_cupy(device)
+    if gpu:
+        import cupy as xp
+        import cupyx
+        xp.cuda.Device(device).use()
+        index_type = xp.int32
+    else:
+        xp = np
+        index_type = np.int64
+
+    (nh, nk, nl), (H, K, L), (lo_h, lo_k, lo_l) = _axes(ranges, step, bins)
+    nkl = nk * nl
+    nvox = nh * nkl
+    lo = xp.asarray([lo_h, lo_k, lo_l], xp.float32)
+    ssum = xp.zeros(nvox, xp.float64)
+    scount = xp.zeros(nvox, index_type)
+    ssq = xp.zeros(nvox, xp.float64)                 # sum of (gain g)^2 * max(r, 1)
+    UBinv = np.linalg.inv(UB)
+    total = sum(len(run.frames) for run in runs)
+    done = 0
+    for run in runs:
+        ny, nx = run.detector.shape
+        ys, xs = np.mgrid[0:ny, 0:nx]
+        px = np.column_stack([xs.ravel(), ys.ravel()]).astype(np.float32)
+        r_lab = xp.asarray(run.detector.scattering_vectors(px).astype(np.float32))
+        corr = None
+        if run.corrections is not None:
+            corr = np.asarray(run.corrections, np.float64).ravel()
+            if corr.shape[0] != r_lab.shape[0]:
+                raise ValueError(f"corrections length {corr.shape[0]} != n_pixels "
+                                 f"{r_lab.shape[0]}")
+            corr = xp.asarray(corr)
+        for img_host, angles in zip(_prefetch(list(run.frames), read_fn, prefetch),
+                                    run.angles):
+            _cancel_check(cancelled)
+            img = xp.asarray(np.asarray(img_host).ravel())
+            if img.shape[0] != r_lab.shape[0]:
+                raise ValueError(f"image has {img.shape[0]} pixels, detector "
+                                 f"{r_lab.shape[0]}")
+            ok = img >= 0
+            if run.hot is not None:
+                ok &= img < run.hot
+            if run.mask_zero:
+                ok &= img != 0
+            r = img.astype(xp.float64)
+            ga = xp.full(r.shape, float(run.gain)) if corr is None else corr * float(run.gain)
+            w_all = (r - float(run.offset)) * ga
+            w2_all = xp.maximum(r, 1.0) * ga * ga
+            for phi in np.atleast_1d(np.asarray(angles, np.float64)):
+                Mn = xp.asarray(frame_matrix(UBinv, run.R0, run.osc_axis, run.sense,
+                                             float(phi), run.phi0))
+                vi = xp.floor((r_lab @ Mn.T - lo) / step).astype(index_type)
+                h0, k0, l0 = vi[:, 0], vi[:, 1], vi[:, 2]
+                inb = (ok & (h0 >= 0) & (h0 < nh) & (k0 >= 0) & (k0 < nk)
+                       & (l0 >= 0) & (l0 < nl))
+                flat = (h0.astype(xp.int64) * nkl + k0 * nl + l0)[inb]
+                if gpu:
+                    cupyx.scatter_add(ssum, flat, w_all[inb])
+                    cupyx.scatter_add(scount, flat, 1)
+                    cupyx.scatter_add(ssq, flat, w2_all[inb])
+                else:
+                    ssum += np.bincount(flat, weights=w_all[inb], minlength=nvox)
+                    scount += np.bincount(flat, minlength=nvox)
+                    ssq += np.bincount(flat, weights=w2_all[inb], minlength=nvox)
+            done += 1
+            if progress_callback:
+                progress_callback(done, total)
+
+    if gpu:
+        sums = [(xp.asnumpy(ssum), xp.asnumpy(scount).astype(np.int64), xp.asnumpy(ssq))]
+        del ssum, scount, ssq, r_lab, corr
+        xp.get_default_memory_pool().free_all_blocks()
+    else:
+        sums = [(ssum, scount, ssq)]
+    return _assemble(H, K, L, UB, wavelengths[0], (nh, nk, nl), sums)
+
+
 # ---------------------------------------------------------------- adapters
 def bragg_registration_rms(vol: Volume, min_count=20, K=300, r_excl=0.6):
     """RMS distance (rlu) of the K brightest well-measured voxels to the nearest

@@ -438,7 +438,13 @@ rawrecon/
                  count-normalisation)
   engine.py      Volume, reconstruct_volume[_gpu], reconstruct_dataset,
                  reconstruct_to_volumedata, bragg_registration_rms, has_cupy,
-                 ReconSetup, prepare_setup, gpu_memory_bytes
+                 ReconSetup, prepare_setup, gpu_memory_bytes,
+                 RunSpec, reconstruct_runs (several runs, one accumulator)
+  bruker.py      Bruker .sfrm frames (section 13): read_sfrm, parse_header,
+                 BrukerDetector, goniometer, find_sfrm_runs, discover_runs,
+                 read_p4p, write_p4p, read_cap_par, read_orientation,
+                 estimate_dark, prepare_bruker, reconstruct_bruker,
+                 bruker_volumedata, main (command line)
   tabbin.py      read_tabbin, find_tabbin
   calibrate.py   geometry_from_tabbin, FittedGeometry, _ground_mapping
   rings.py       PixelPolar, ring_statistics, detect_rings, RingMask
@@ -545,3 +551,133 @@ resident memory of the process was 6.0 GB above the memory before
 chain held 3.1 to 3.4 GB. The frames are streamed.
 The GPU holds the model volume, the pixel vectors (12 bytes per pixel) and
 the temporary arrays of one frame.
+
+## 13. Bruker .sfrm frames
+
+`rawrecon/bruker.py` reconstructs the frames of a Bruker APEX data collection
+(PHOTON II, kappa goniometer) without CrysAlisPro or SAINT. All selected runs
+`<stem>_<run>_<frame>.sfrm` of a folder go into one volume.
+
+```bash
+python -m rspace3d.rawrecon.bruker FOLDER --orient FILE --runs 14-24 \
+    --range 8 --step 0.025 --substeps 4 --out vol.h5
+# options: --component N (twin component of a .p4p), --dark auto|ADU,
+#          --geometry header|p4p|FILE.p4p|FILE.json, --saturation N,
+#          --no-corrections, --cpu, --device N, --stem STEM
+```
+
+```python
+from rspace3d.rawrecon import bruker
+from rspace3d.volume_builder import save_volume_h5
+vol, info = bruker.reconstruct_bruker(folder, orient='x.p4p', runs='14-24',
+                                      ranges=((-8, 8),) * 3, step=0.025, substeps=4)
+save_volume_h5('vol.h5', bruker.bruker_volumedata(vol, info))
+```
+
+In the GUI (`rspace3d-reconstruct`), a folder with `.sfrm` frames and no `.cbf`
+frames opens in Bruker mode; the settings are on the Advanced page (*Bruker
+frames*). The frame tools are not available in Bruker mode.
+
+**What comes from where.** Scan angles, scan axis, frame width, exposure time,
+wavelength, image size and the detector geometry come from the `.sfrm`
+headers: `ANGLES` (2theta, omega, phi, chi at the start of the frame), `AXIS`
+(2 = omega, 3 = phi), `INCREME`, `CUMULAT` (exposure), `CENTER` (beam centre at
+2theta = 0), `DISTANC` (second value, cm), `DETTYPE` (pixels per cm at 512 rows,
+scaled by `NROWS` / 512), `DETPAR` (the SAINT detector corrections X-Cen, Y-Cen
+in pixels and Dist in cm, added to the centre and the distance, then pitch,
+roll, yaw in deg), `WAVELEN` (first value) and `AUTORNG` (saturation level).
+The detector geometry can come from a `.p4p` instead (see *Detector geometry*
+below). The angle of frame n of a run is the
+`ANGLES` value of the first frame plus (n - first) x `INCREME`; the headers of
+the first and last frames are checked at discovery and the header of each
+frame is checked when it is read (0.01 deg tolerance), so a frame with a wrong
+number stops the run. CrysAlisPro stores omega runs in reverse frame order and
+flips the images, so nothing of the CrysAlisPro `.run` file is used.
+
+**Geometry (SAINT convention).** Lab: beam +X, Z up. G = Rz(omega) Rx(-chi)
+Rz(-phi). Omega scan: axis lab Z, sense +1. Phi scan: axis Rz(omega) Rx(-chi) Z,
+sense -1. R0 = G at the start of frame 1. The detector swings by 2theta about
+Z; XD runs along -Y and YD along +Z at 2theta = 0; the tilts rotate the
+detector about the sample, Rz(yaw) Ry(pitch) Rx(-roll). fabio row 0 is the top
+row of the detector, so `read_sfrm` flips the rows (row index = YD).
+
+**Orientation.** `.p4p` / `.spin`: UB = rows ORT1, ORT2, ORT3 (component n >= 2:
+ORT1n, ORT2n, ORT3n), v = UB hkl in 1/A in the goniometer frame at zero angles.
+`ZEROS` of a component are not applied (a warning is given if they are not 0).
+A diagonal ORT matrix (the 10 A placeholder of a CELL_NOW harvest) is refused.
+CrysAlisPro `.par` of the imported frames: UB = diag(-1, -1, 1) UB_cap / lambda,
+lambda from `CRYSTALLOGRAPHY WAVELENGTH` or, for `MO` and the like, the
+K-alpha mean (2 A1 + A2) / 3 of its wavelength line. `write_p4p` writes a
+minimal `.p4p` (1 to 8 components, no detector rows).
+
+**Detector geometry.** The user selects it (`geometry=`, `--geometry`, GUI
+*Detector geometry*):
+
+| Choice | Source |
+|---|---|
+| `header` (default) | `CENTER`, `DISTANC`, `DETPAR` of each run's frames |
+| `p4p` | `ADPAR` and `ADCOR` of the orientation `.p4p`, for example the geometry that SAINT refined |
+| a `.p4p` / `.spin` file | `ADPAR` and `ADCOR` of that file |
+| a JSON file or a dict | `dist` (cm), `xc`, `yc` (pixels), `pitch`, `roll`, `yaw` (deg), optional `ppc` (pixels/cm), at the top level or under `geometry`, for example a geometry refined with another program |
+
+`ADPAR` holds the nominal beam centre X, Y at 2theta = 0 (pixels), the distance
+(cm) and the frame size; `ADCOR` holds the SAINT "Detector corrections"
+X-Cen, Y-Cen (pixels), Dist (cm), Pitch, Roll, Yaw (deg), the same layout as
+`DETPAR`. SAINT refines the centre and the distance as these corrections, so
+they are added: xc = X + X-Cen, yc = Y + Y-Cen, dist = distance + Dist. The
+pixel size always comes from the frame header, and 2theta from each run. Refused:
+the `ADPAR` placeholder 512, 512, 5.0 of a CELL_NOW harvest, a frame size that
+is not the size of the frames, `ADCOR2` ... rows that differ from `ADCOR`, and a
+run selection with more than one header distance (one file holds one
+position). The log prints the chosen geometry next to the header geometry and
+says when the two are the same (a `.p4p` that was not refined).
+
+**Pixels.** Value = (raw - dark) / exposure x 1 / (P cos^3 alpha), with
+P = (1 + cos^2 2theta) / 2 (unpolarised beam) and alpha the angle between the
+ray and the normal of the swung, tilted detector (`corrections.pixel_corrections`
+assumes the normal along the beam, which is wrong for a swung detector).
+Pixels with 0 counts or at or above the saturation level are not used. Each
+frame is read once and deposited at `substeps` angles
+(j + (s + 0.5) / substeps) x `INCREME` after the start of the run. All runs go
+into one accumulator (`engine.reconstruct_runs`); the variance follows the
+engine rule max(raw, 1) (gain g)^2 per deposit. The raw counts are ADU with a
+dark pedestal, not photons, and the sub-angle deposits of one pixel are not
+independent, so this variance is a relative measure only.
+
+**Dark level.** `dark='auto'` (default) takes, for each exposure time, the
+median of the beamstop shadow (6 px around the direct beam, in 3 frames of each
+run) if the shadow is darker than the ring 20-40 px around it; otherwise the
+25th percentile of the pixels, which is approximate. A number overrides it.
+
+**Validation** (MAPbBr3 100 K, lab Bruker D8, runs 14-24, pseudo-cubic UB,
++-8 r.l.u., step 0.025, 4 sub-angles): an earlier reconstruction of the same
+data, made run by run with a separate script and the same geometry and dark
+level, gives the same volume. The measured voxels are the same (61.8110 %,
+0 voxels differ), the pixel count is the same in every voxel, and the
+intensities of the 100,000 strongest voxels agree to 1.2e-7 (relative); Bragg
+registration RMS 0.1008 r.l.u. in both. The single pass takes 33 s on one
+RTX 3090 (the run-by-run script: 344 s).
+`tests/test_bruker.py` forward-simulates spots for an omega and a phi run at
+non-zero 2theta, chi and detector tilts; a wrong scan sense, a wrong chi sign
+or a missing row flip each fail the test.
+
+**Limits.** Only omega and phi scans. The tilt model (rotation about the
+sample) was checked by the refinement of one dataset, not against the SAINT
+code. The frame headers of the validation dataset give a beam centre 2 px
+from the refined centre. With the header geometry the strongest reflections
+of the six twin states are 0.006-0.018 r.l.u. (median) farther from the
+positions predicted by the refined twin matrices, and their peak-to-background
+contrast is 17-28 % lower. The twin matrices were refined together with that
+geometry, so these two numbers favour it. Two measures without predicted
+positions agree: with the header geometry the 1,000 brightest voxels are 26 %
+lower, and for 2,000 peaks found in each volume the ratio of the peak maximum to
+the sum of its 5 x 5 x 5 box is 20 % lower. The Bragg registration RMS is lower
+with the header geometry (0.0945 against 0.1008 r.l.u.), but it measures the
+distance of the brightest voxels from integer pseudo-cubic nodes, which the
+twin splitting of this crystal also sets.
+The detector corrections X-Cen, Y-Cen, Dist (`DETPAR`, `ADCOR`) are added to
+the nominal values, as the SAINT listing names them; they are 0 in the frames
+and in the SAINT `.p4p` of the validation dataset, so the sign was not checked
+on real data. No `.p4p` with a SAINT-refined detector geometry was available
+(the SAINT trial on these frames kept the header values, and the APEX
+`work/*.p4p` files hold the CELL_NOW placeholder).

@@ -13,6 +13,9 @@ mask heuristic needed, unlike the .img/unwarp path.
 Frame tools (`frames`, `rings`, `frame_model`): odd and even half volumes in
 one pass, a powder-ring detector and mask, a per-frame model of additive and
 scale contamination, and the chain that applies them (`run_frame_chain`).
+
+Bruker .sfrm frames: `from rspace3d.rawrecon import bruker` (several runs into
+one volume with `reconstruct_runs`; command line `python -m rspace3d.rawrecon.bruker`).
 """
 from .geometry import (FlatDetector, find_crysalis_par, find_cbf_frames,
                        read_crysalis_par, orient_from_frame, index_frame, detect_peaks)
@@ -20,7 +23,8 @@ from .corrections import pixel_corrections, pixel_directions
 from .engine import (Volume, reconstruct_volume, reconstruct_volume_gpu,
                      reconstruct_dataset, reconstruct_to_volumedata,
                      bragg_registration_rms, has_cupy, ReconSetup, prepare_setup,
-                     gpu_memory_bytes, parse_frame_selection, frame_metadata)
+                     gpu_memory_bytes, parse_frame_selection, frame_metadata,
+                     RunSpec, reconstruct_runs)
 from .tabbin import read_tabbin, find_tabbin
 from .calibrate import geometry_from_tabbin, FittedGeometry
 from .rings import (PixelPolar, RingStats, RingDetection, RingMask, ring_statistics,
@@ -37,7 +41,7 @@ __all__ = [
     "Volume", "reconstruct_volume", "reconstruct_volume_gpu", "reconstruct_dataset",
     "reconstruct_to_volumedata", "bragg_registration_rms", "has_cupy",
     "ReconSetup", "prepare_setup", "gpu_memory_bytes", "parse_frame_selection",
-    "frame_metadata",
+    "frame_metadata", "RunSpec", "reconstruct_runs",
     "read_tabbin", "find_tabbin", "geometry_from_tabbin", "FittedGeometry",
     "PixelPolar", "RingStats", "RingDetection", "RingMask", "ring_statistics", "detect_rings",
     "FrameModel", "ModelOptions", "fit_frame_model",

@@ -1781,6 +1781,7 @@ _PROVENANCE_KEYS: dict[str, Callable[[Any], Any]] = {
     'variance_model': str, 'weighting': str, 'rejection': str,
     'frame_correction': str,
     'frame_selection': str, 'n_frames_used': int, 'n_frames_total': int,
+    'recon_settings': str,
 }
 
 

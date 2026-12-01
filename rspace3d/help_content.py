@@ -171,6 +171,32 @@ Strong powder rings can make this number larger, so look at the volume too.</li>
 planes. The Bragg peaks must be on the crossings of the grid lines in all three plane
 orientations.</p>
 
+<h2>Bruker .sfrm frames</h2>
+<p>A folder with Bruker frames <code>&lt;stem&gt;_&lt;run&gt;_&lt;frame&gt;.sfrm</code> (and no
+<code>.cbf</code> frames) opens in Bruker mode. All runs go into one volume. The window reads
+the scan angles, the scan axis (omega or phi), the exposure time and the detector geometry
+(distance, beam centre, pixel size, 2&theta; and tilts) from the frame headers.</p>
+{_table(['Setting (Advanced page, Bruker frames)', 'What it does'], [
+    ['Runs to use', 'The runs, for example <code>14-24</code>. Empty: all runs.'],
+    ['Sub-angles per frame', 'Each frame goes into the volume at this number of angles in its '
+     'rotation width (standard 4).'],
+    ['Dark level', '<i>auto</i>: the median of the beamstop shadow, for each exposure time. '
+     'Without a shadow: the 25th percentile of the pixels, which is approximate. Or a value '
+     'in ADU.'],
+    ['Orientation', 'The ORT rows of a <code>.p4p</code> or <code>.spin</code> file, or the UB '
+     'of the CrysAlisPro <code>.par</code> of the imported frames. A placeholder matrix (for '
+     'example from CELL_NOW) is not used.'],
+    ['Twin component', 'The component of a <code>.p4p</code> with more than one orientation.'],
+    ['Detector geometry', '<i>frame headers</i>; <i>.p4p</i>: the ADPAR and ADCOR rows of the '
+     'orientation <code>.p4p</code>, for example the geometry that SAINT refined; or a '
+     '<i>file</i> (<code>.p4p</code> or JSON). The log shows the geometry next to the header '
+     'values.'],
+], [36, 64])}
+<p>Each pixel value is (counts &minus; dark level) / exposure time, with the solid-angle
+correction of the tilted detector and the polarisation of an unpolarised beam. Pixels with 0
+counts or at the saturation level of the header are not used. The frame tools are not
+available for Bruker frames.</p>
+
 <h2>Problems</h2>
 {_table(['Message or symptom', 'Cause and fix'], [
     ['<i>Found N .cbf frames but no *_cracker.par / *.par</i> (below the folder), or '

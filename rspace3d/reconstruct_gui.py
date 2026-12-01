@@ -9,6 +9,11 @@ computes the reconstruction on the GPU from the raw detector frames:
 Unmeasured voxels are known exactly (zero contributing pixels -> NaN), so there is
 no coverage-mask guesswork; measured-but-zero voxels stay 0.0.
 
+A folder of Bruker .sfrm frames (<stem>_<run>_<frame>.sfrm) opens in Bruker mode:
+the runs, angles, exposure and detector geometry come from the frame headers, the
+orientation from a .p4p / .spin file or the CrysAlisPro .par of the imported frames
+(rawrecon.bruker). The frame tools are not available in Bruker mode.
+
 Pages (the side bar of the window):
   Reconstruct  folder, Laue group, grid, output and one button that reconstructs,
                symmetrises with the standard averaging and saves.
@@ -37,6 +42,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import QThread, pyqtSignal, Qt
 
 from . import __version__, rawrecon, ui
+from .rawrecon import bruker
 from .averaging import COUNTS_MAD, COUNTS_MODEL, Cancelled, candidate_kwargs
 from .averaging_panel import AveragingPanel, AveragingSettings, engine_name
 from .volume_builder import (
@@ -136,6 +142,9 @@ class ReconstructGUI(ui.Shell):
         self._out_dir: str | None = None       # None: the dataset folder
         self._last_saved: str | None = None    # the last symmetrised file
         self._raw_saved: str | None = None     # the raw file of the selected volume
+        self._bruker: dict | None = None       # Bruker mode: stem, runs, BrukerRun list
+        self._orient_choice: str | None = None    # orientation file chosen by the user
+        self._geometry_file: str | None = None    # Bruker geometry JSON (None: frame headers)
         self._build_ui()
 
         engine = ENGINE_WORDS[engine_name()]
@@ -181,6 +190,11 @@ class ReconstructGUI(ui.Shell):
         self.nframes.editingFinished.connect(self._apply_frames_change)
         for w in (self.corr_chk, self.tabbin_chk, self.axis_chk):
             w.toggled.connect(self._on_setup_changed)
+        self.runs_edit.textChanged.connect(self._on_runs_changed)
+        for w in (self.substeps, self.dark):
+            w.valueChanged.connect(self._update_run_note)
+        self.geometry_combo.currentIndexChanged.connect(self._update_run_note)
+        self.component.valueChanged.connect(self._on_component_changed)
         self.save_raw_chk.toggled.connect(self._update_files_label)
         self.avg_settings.changed.connect(self._update_avg_label)
         ui.guard_wheel(self)
@@ -197,7 +211,8 @@ class ReconstructGUI(ui.Shell):
             'Browse...', clicked=self._browse_folder,
             tip='Folder with the raw .cbf rotation frames. The .cbf\n'
                 'stem need not match the folder name - it is\n'
-                'auto-detected from the numbered frames present.')
+                'auto-detected from the numbered frames present.\n'
+                'A folder of Bruker .sfrm frames opens in Bruker mode.')
         ui.set_role(self.browse_btn, 'primary')      # the first action in a new window
         top = QHBoxLayout()
         top.addWidget(self.folder_label, 1)
@@ -205,7 +220,8 @@ class ReconstructGUI(ui.Shell):
         s1.add(top)
         self.dataset_hint = s1.add_hint(
             'Select the folder with the raw .cbf frames. The folder also needs the '
-            '*_cracker.par and the *_peakhunt.tabbin of CrysAlisPro.')
+            '*_cracker.par and the *_peakhunt.tabbin of CrysAlisPro. A folder of Bruker '
+            '.sfrm frames needs a .p4p or the CrysAlisPro .par of the imported frames.')
         self.dataset_note = s1.add(ui.Banner('error'))
         self.info_grid = ui.FactGrid(['Frames', 'Detector', 'Wavelength', 'Scan', 'Unit cell'])
         self.info_grid.setVisible(False)
@@ -390,7 +406,8 @@ class ReconstructGUI(ui.Shell):
         fa.addRow('Frames to use', self.nframes)
         self.frames_note = ui.Banner('error')
         fa.addRow(self.frames_note)
-        ui.form_hint(fa, 'Empty: all frames. n: the first n frames. Ranges: 1-369, 901-1289.')
+        frames_hint = ui.form_hint(fa, 'Empty: all frames. n: the first n frames. Ranges: 1-369, '
+                                       '901-1289.')
         self.subfolder_par_chk = QCheckBox('Search subfolders for the .par file')
         self.subfolder_par_chk.setToolTip(
             'If the *_cracker.par is not in the selected folder itself but in a\n'
@@ -406,8 +423,8 @@ class ReconstructGUI(ui.Shell):
             'Uncheck to instead index frame 1 directly (only works for a clean,\n'
             'correctly-headered dataset with a lab-Y oscillation axis).')
         fa.addRow(self.tabbin_chk)
-        ui.form_hint(fa, 'The fit uses the peaks of *_peakhunt.tabbin. Untick it only for a '
-                         'clean dataset with a correct frame header.')
+        tabbin_hint = ui.form_hint(fa, 'The fit uses the peaks of *_peakhunt.tabbin. Untick it '
+                                       'only for a clean dataset with a correct frame header.')
         self.axis_chk = QCheckBox('Correct the rotation axis (recommended)')
         self.axis_chk.setChecked(True)
         self.axis_chk.setToolTip(
@@ -416,8 +433,8 @@ class ReconstructGUI(ui.Shell):
             'for a crystal with split peaks at low temperature.')
         self.tabbin_chk.toggled.connect(self.axis_chk.setEnabled)
         fa.addRow(self.axis_chk)
-        ui.form_hint(fa, 'The program corrects the axis only if the peaks are then nearer to '
-                         'integer hkl. The log says if it did.')
+        axis_hint = ui.form_hint(fa, 'The program corrects the axis only if the peaks are then '
+                                     'nearer to integer hkl. The log says if it did.')
         self.gpu_chk = QCheckBox('Use the GPU (CuPy)'); self.gpu_chk.setChecked(True)
         self.gpu_chk.setToolTip('Reconstruct on the GPU via CuPy (tens of seconds for\n'
                                 'a full scan). Uncheck to force the CPU path.')
@@ -438,7 +455,8 @@ class ReconstructGUI(ui.Shell):
                                  '(detector fast) plane. ~0.95 for a synchrotron,\n'
                                  '0.5 = unpolarised.')
         fb.addRow('Polarisation fraction', self.pol_frac)
-        ui.form_hint(fb, 'About 0.95 for a synchrotron, 0.5 for an unpolarised source.')
+        pol_hint = ui.form_hint(fb, 'About 0.95 for a synchrotron, 0.5 for an unpolarised '
+                                    'source.')
         self.hot = QDoubleSpinBox(); self.hot.setRange(0, 1e9); self.hot.setDecimals(0)
         self.hot.setValue(0); self.hot.setSingleStep(1e5)
         self.hot.setSpecialValueText('off')
@@ -449,6 +467,63 @@ class ReconstructGUI(ui.Shell):
         ui.form_hint(fb, 'Pixels with more counts are ignored. A limit also cuts saturated '
                          'Bragg maxima. 0 means no limit.')
         gb.add(fb)
+        # Rows of the CrysAlisPro (.cbf) mode; Bruker mode hides them
+        self._cbf_rows = [(fa, w) for w in (self.nframes, frames_hint, self.subfolder_par_chk,
+                                            self.tabbin_chk, tabbin_hint, self.axis_chk,
+                                            axis_hint)] + [(fb, self.pol_frac), (fb, pol_hint)]
+
+        gbr = ui.Section('Bruker frames', help_topic='advanced')
+        fbr = ui.form()
+        self.runs_edit = QLineEdit()
+        self.runs_edit.setPlaceholderText('all')
+        self.runs_edit.setMinimumWidth(220)
+        self.runs_edit.setToolTip('Runs to use, for example 14-24 or 13, 15-17. Empty or "all":\n'
+                                  'all runs. The run is the number before the frame number in\n'
+                                  '<stem>_<run>_<frame>.sfrm.')
+        fbr.addRow('Runs to use', self.runs_edit)
+        self.runs_note = ui.Banner('error')
+        fbr.addRow(self.runs_note)
+        self.substeps = QSpinBox(); self.substeps.setRange(1, 16); self.substeps.setValue(4)
+        self.substeps.setToolTip('Each frame goes into the volume at this number of angles,\n'
+                                 'spread over its rotation width (INCREME of the header).')
+        fbr.addRow('Sub-angles per frame', self.substeps)
+        self.dark = QDoubleSpinBox(); self.dark.setRange(-1, 1e5); self.dark.setDecimals(1)
+        self.dark.setSpecialValueText('auto'); self.dark.setValue(-1)
+        self.dark.setToolTip('Dark level subtracted from each pixel (ADU). auto: the median of\n'
+                             'the beamstop shadow for each exposure time; without a shadow,\n'
+                             'the 25th percentile of the pixels (approximate).')
+        fbr.addRow('Dark level (ADU)', self.dark)
+        self.orient_label = ui.label('', wrap=True, selectable=True)
+        self.orient_btn = ui.button(
+            'Change...', clicked=self._browse_orientation,
+            tip='Orientation file: the ORT rows of a .p4p or .spin file, or\n'
+                'the UB of the CrysAlisPro .par of the imported frames.')
+        fbr.addRow('Orientation', ui.row(self.orient_label, self.orient_btn))
+        self.component = QSpinBox(); self.component.setRange(1, 8)
+        self.component.setToolTip('Twin component of a .p4p file (ORT1n-ORT3n for n >= 2).')
+        fbr.addRow('Twin component', self.component)
+        self.geometry_combo = QComboBox()
+        for text, key in (('frame headers', 'header'), ('.p4p (ADPAR, ADCOR)', 'p4p'),
+                          ('file', 'file')):
+            self.geometry_combo.addItem(text, key)
+        self.geometry_combo.setToolTip(
+            'Detector geometry (beam centre, distance and tilts):\n'
+            'frame headers: CENTER, DISTANC and DETPAR of the .sfrm files.\n'
+            '.p4p: ADPAR and ADCOR of the orientation .p4p, for example the\n'
+            'geometry that SAINT refined.\n'
+            'file: a .p4p, or a JSON file with dist, xc, yc, pitch, roll, yaw.')
+        self.geometry_btn = ui.button('Choose...', clicked=self._browse_geometry,
+                                      tip='Choose the geometry file (.p4p or .json).')
+        self.geometry_label = ui.label('', 'caption', wrap=True, selectable=True)
+        fbr.addRow('Detector geometry', ui.row(self.geometry_combo, self.geometry_btn,
+                                               self.geometry_label))
+        gbr.add(fbr)
+        gbr.setToolTip('Angles, exposure and the header geometry come from the .sfrm files.')
+        self._hot_tips = (self.hot.toolTip(),
+                          'Ignore pixels with counts at or above this. 0 (default) uses\n'
+                          'the saturation level of the frame header (AUTORNG).')
+        gbr.setVisible(False)
+        self.bruker_group = gbr
 
         gc = ui.Section('Binning of the symmetrised volume', help_topic='grid')
         fc = ui.form()
@@ -472,7 +547,7 @@ class ReconstructGUI(ui.Shell):
         self.reset_btn = ui.button('Reset to the standard settings', clicked=self._reset_advanced,
                                    tip='Set all settings of this page to the standard values.')
         bar.addWidget(self.reset_btn)
-        self.adv_tab = ui.two_columns([ga, gb], [gc, self.avg_settings])
+        self.adv_tab = ui.two_columns([ga, gbr, gb], [gc, self.avg_settings])
         self.add_page('Advanced', 'Advanced',
                       'Settings that a standard run does not need.', self.adv_tab, 'advanced',
                       footer=self.adv_bar)
@@ -491,6 +566,11 @@ class ReconstructGUI(ui.Shell):
         self.hot.setValue(0)
         self.bin_xy.setValue(1)
         self.bin_z.setValue(1)
+        self.runs_edit.setText('')
+        self.substeps.setValue(4)
+        self.dark.setValue(-1)
+        self.component.setValue(1)
+        self._use_header_geometry()
         self.avg_settings.reset()
         self._log('Advanced: the settings are the standard settings again.')
 
@@ -548,8 +628,12 @@ class ReconstructGUI(ui.Shell):
             self._set_folder(folder)
 
     def _set_folder(self, folder):
+        if folder != self._folder:              # files chosen for the earlier folder
+            self._orient_choice = None
+            self._use_header_geometry()
         self._folder = folder
         self._par = None
+        self._bruker = None
         # A new folder invalidates the previous reconstruction: otherwise the
         # save steps would save/symmetrise the old volume under the new
         # folder's name.
@@ -575,6 +659,15 @@ class ReconstructGUI(ui.Shell):
         if old_numbers and old_numbers != self._numbers and self._frame_choice_text():
             self.nframes.setText('')
             self._log('  Frames to use was reset for the new folder.')
+        if not frames:
+            try:
+                stem, groups = bruker.find_sfrm_runs(folder)
+            except OSError:
+                stem, groups = None, {}
+            if groups:
+                self._set_bruker_folder(folder, stem)
+                return
+        self._show_bruker_mode(False)
         par = rawrecon.find_crysalis_par(folder)
         if par is None:                                  # optionally search subfolders
             par = self._find_par_maybe_subfolders(folder)
@@ -670,6 +763,207 @@ class ReconstructGUI(ui.Shell):
         if self._folder:
             self._set_folder(self._folder)          # re-detect with the new setting
 
+    # ── Bruker mode (.sfrm frames) ──
+    def _set_bruker_folder(self, folder, stem):
+        """Read the runs of <stem>_<run>_<frame>.sfrm and the orientation file."""
+        try:
+            stem, runs, all_runs, n_total = bruker.discover_runs(folder, stem=stem)
+        except Exception as e:
+            self._show_bruker_mode(False)
+            self._fail_folder(f'Could not read the Bruker frames: {e}')
+            return
+        self._bruker = {'stem': stem, 'runs': all_runs, 'all': runs}
+        self._n_total = n_total
+        self._show_bruker_mode(True)
+        self.frames_note.clear()
+        if self._load_bruker_orientation():
+            self._refresh_bruker_facts()
+
+    def _show_bruker_mode(self, on):
+        """Show the Bruker settings and hide the CrysAlisPro-only rows, or the reverse."""
+        for form, w in self._cbf_rows:
+            form.setRowVisible(w, not on)
+        self.bruker_group.setVisible(on)
+        self.hot.setToolTip(self._hot_tips[1 if on else 0])
+        if not on:
+            self.runs_note.clear()
+
+    def _load_bruker_orientation(self):
+        """UB of the orientation file (chosen, or the first usable one in the folder).
+        False (and a message) if there is none."""
+        b = self._bruker
+        path, skipped = self._orient_choice, []
+        if path is None:
+            path, skipped = bruker.find_orientation_file(self._folder)
+        for name, why in skipped:
+            self._log(f'  skipped {name}: {why}')
+        n_runs = len(b['runs'])
+        if path is None:
+            self.orient_label.setText('none')
+            self._fail_folder(f'Found {self._n_total} .sfrm frames in {n_runs} runs but no usable '
+                              'orientation file (.p4p, .spin or CrysAlisPro .par). Choose one on '
+                              'the Advanced page (Bruker frames).')
+            return False
+        self.orient_label.setText(os.path.basename(path))
+        try:
+            ub, desc, warns = bruker.read_orientation(path, self.component.value(),
+                                                      wavelength=b['all'][0].header.wavelength)
+        except Exception as e:
+            self._par = None
+            self._fail_folder(f'Could not read the orientation file {os.path.basename(path)}: {e}')
+            return False
+        for w in warns:
+            self._log(f'  WARNING: {w}')
+        self._par = path
+        self._recip = np.asarray(ub, float)
+        b['orientation'] = desc
+        return True
+
+    def _refresh_bruker_facts(self):
+        """The dataset facts, the data reach and the run button of Bruker mode."""
+        from .rawrecon.engine import _reciprocal_cell
+        b = self._bruker
+        runs = b['all']
+        h0 = runs[0].header
+        cell = _reciprocal_cell(self._recip)
+        axes = [r.axis_name for r in runs]
+        tths = sorted({round(r.header.two_theta, 2) for r in runs})
+        exps = sorted({r.header.exposure for r in runs})
+        incs = sorted({r.header.increment for r in runs})
+        facts = {
+            'Frames': f'{self._n_total} in {len(runs)} runs ({b["stem"]}_<run>_*.sfrm), runs '
+                      f'{bruker.runs_text(b["runs"])}',
+            'Detector': f'{h0.shape[1]} x {h0.shape[0]} px, distance {10 * h0.distance_cm:.1f} '
+                        f'mm, 2theta {", ".join(f"{t:g}" for t in tths)} deg',
+            'Wavelength': f'{h0.wavelength:.5f} Å',
+            'Scan': (f'{axes.count("omega")} omega and {axes.count("phi")} phi runs, frames of '
+                     f'{", ".join(f"{v:g}" for v in incs)} deg, '
+                     f'{", ".join(f"{v:g}" for v in exps)} s'),
+            'Unit cell': (f'a = {cell["a"]:.4f}, b = {cell["b"]:.4f}, c = {cell["c"]:.4f} Å\n'
+                          f'alpha = {cell["alpha"]:.2f}, beta = {cell["beta"]:.2f}, '
+                          f'gamma = {cell["gamma"]:.2f} deg\n{b["orientation"]}')}
+        for lab in self.reach_labels.values():
+            lab.setText('')
+        try:
+            reach = [data_reach(r.header.detector(), cell) for r in runs]
+            qmax = max(q for q, _ in reach)
+            for k, axis in enumerate('hkl'):
+                value = max(r[1][k] for r in reach)
+                self.reach_labels[axis].setText(f'data to ±{value:.2f}')
+            facts['Wavelength'] += f' (d_min = {1.0 / qmax:.3f} Å at the detector corners)'
+        except Exception:
+            pass
+        self._facts = facts
+        self._update_frames_note()
+        self.info_grid.setVisible(True)
+        self.dataset_hint.setVisible(False)
+        self.dataset_note.clear()
+        ui.set_role(self.browse_btn, None)
+        self._log(f'  Bruker frames: {len(runs)} runs ({bruker.runs_text(b["runs"])}), '
+                  f'{self._n_total} frames; orientation {b["orientation"]}')
+        self.run_btn.setEnabled(True)
+        self._check_laue(switch=True)
+        self._update_files_label()
+        self._update_run_note()
+        self.set_status('Bruker frames read. Check the settings, then click Reconstruct and save.')
+
+    def _bruker_runs(self):
+        """(selected run numbers, None) or (None, error text) of 'Runs to use'."""
+        try:
+            return bruker.parse_runs(self.runs_edit.text(), self._bruker['runs']), None
+        except ValueError as exc:
+            return None, str(exc)
+
+    def _update_runs_note(self):
+        runs, err = self._bruker_runs()
+        if err:
+            self.runs_note.show_message(err, 'error')
+        else:
+            self.runs_note.clear()
+        if self._facts:
+            facts = dict(self._facts)
+            if err:
+                facts['Frames'] += ', the run selection is not valid'
+            elif runs != self._bruker['runs']:
+                n = sum(r.n_frames for r in self._bruker['all'] if r.number in runs)
+                facts['Frames'] += f'; {n} frames of runs {bruker.runs_text(runs)} selected'
+            self.info_grid.set_values(facts)
+
+    def _on_runs_changed(self, *_):
+        if self._bruker is not None:
+            self._update_runs_note()
+        self._update_run_note()
+
+    def _on_component_changed(self, *_):
+        if self._bruker is not None and self._load_bruker_orientation():
+            self._refresh_bruker_facts()
+
+    def _browse_orientation(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Select the orientation file', self._folder or '',
+            'Orientation (*.p4p *.spin *.par);;All files (*)')
+        if path:
+            self._orient_choice = path
+            if self._folder:
+                self._set_folder(self._folder)
+
+    def _browse_geometry(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Select the detector geometry',
+                                              self._folder or '',
+                                              'Geometry (*.p4p *.spin *.json);;All files (*)')
+        if not path:
+            return
+        try:
+            bruker.load_geometry(path)
+        except Exception as e:
+            QMessageBox.warning(self, 'Detector geometry',
+                                f'Could not read {os.path.basename(path)}:\n{e}')
+            return
+        self._geometry_file = path
+        self.geometry_label.setText(os.path.basename(path))
+        self.geometry_combo.setCurrentIndex(self.geometry_combo.findData('file'))
+        self._log(f'  detector geometry file {path}')
+        self._update_run_note()
+
+    def _use_header_geometry(self):
+        self._geometry_file = None
+        self.geometry_label.setText('')
+        self.geometry_combo.setCurrentIndex(self.geometry_combo.findData('header'))
+        self._update_run_note()
+
+    def _geometry_choice(self):
+        """The `geometry` argument of `bruker.reconstruct_bruker`: None (frame headers),
+        'p4p' (the orientation .p4p) or the chosen file."""
+        mode = self.geometry_combo.currentData()
+        return {'header': None, 'p4p': 'p4p', 'file': self._geometry_file}[mode]
+
+    def _geometry_error(self):
+        """Why the geometry choice cannot be used, or None."""
+        mode = self.geometry_combo.currentData()
+        if mode == 'p4p' and not (self._par or '').lower().endswith(('.p4p', '.spin')):
+            return ('The .p4p geometry needs a .p4p or .spin orientation file. Choose one, or '
+                    'choose the .p4p as the geometry file.')
+        if mode == 'file' and not self._geometry_file:
+            return 'Choose the geometry file (.p4p or .json).'
+        return None
+
+    def _bruker_settings(self):
+        """Keyword arguments of `bruker.reconstruct_bruker` from the Bruker settings."""
+        return {'orient': self._par, 'component': self.component.value(),
+                'runs': self.runs_edit.text().strip() or None, 'stem': self._bruker['stem'],
+                'geometry': self._geometry_choice(),
+                'dark': 'auto' if self.dark.value() < 0 else self.dark.value(),
+                'substeps': self.substeps.value()}
+
+    def _bruker_key(self):
+        """The Bruker settings as a part of the settings key (None in .cbf mode)."""
+        if self._bruker is None:
+            return None
+        runs, _ = self._bruker_runs()
+        return (tuple(runs) if runs else ('not valid', self.runs_edit.text().strip()),
+                self.substeps.value(), self.dark.value(), self.component.value(),
+                self.geometry_combo.currentData(), self._geometry_file)
+
     def _check_laue(self, switch=False):
         """Show a note if the cell metric does not allow the Laue group.
 
@@ -762,6 +1056,9 @@ class ReconstructGUI(ui.Shell):
 
     def _update_frames_note(self):
         """The validation note under the field and the frame count in the dataset facts."""
+        if self._bruker is not None:
+            self._update_runs_note()
+            return
         err = self._frame_choice()[2]
         if err:
             self.frames_note.show_message(err, 'error')
@@ -832,7 +1129,7 @@ class ReconstructGUI(ui.Shell):
     def _output_paths(self, laue, tag):
         """(symmetrised file, raw file or None) in the output folder."""
         out = self._out_dir or self._folder
-        name = ((self._info or {}).get('name')
+        name = ((self._info or {}).get('name') or (self._bruker or {}).get('stem')
                 or os.path.basename(os.path.normpath(self._folder)))
         suffix = laue.replace('/', '').replace('-', 'bar')
         sym = os.path.join(out, f'{name}_recon_sym_{suffix}{tag}.h5')
@@ -874,6 +1171,12 @@ class ReconstructGUI(ui.Shell):
             role = 'error'
             text = ('The frame selection is not valid (Advanced page): '
                     f'{self._frame_choice()[2]}')
+        elif self._bruker is not None and self._bruker_runs()[1]:
+            role = 'error'
+            text = f'The run selection is not valid (Advanced page): {self._bruker_runs()[1]}'
+        elif self._bruker is not None and self._geometry_error():
+            role = 'error'
+            text = f'Detector geometry (Advanced page): {self._geometry_error()}'
         elif self._vd is not None and self._recon_key == self._settings_key():
             text = ('The reconstruction is in memory. A click symmetrises and saves without a '
                     'new reconstruction.')
@@ -893,7 +1196,8 @@ class ReconstructGUI(ui.Shell):
         return repr((self._folder, self._par, self._ranges(), self.dq.value(), self._bins(),
                      self._frames_setting(), self._corrections(), self.hot.value(),
                      self.tabbin_chk.isChecked(),
-                     self.tabbin_chk.isChecked() and self.axis_chk.isChecked()))
+                     self.tabbin_chk.isChecked() and self.axis_chk.isChecked(),
+                     self._bruker_key()))
 
     def _grid_ok(self):
         if any(hi <= lo for lo, hi in self._ranges()):
@@ -913,6 +1217,17 @@ class ReconstructGUI(ui.Shell):
         if err:
             self._log(f'The frame selection is not valid: {err}')
             self.set_status('The frame selection is not valid. Correct it on the Advanced page.')
+            self._update_run_note()
+            return
+        if self._bruker is not None and self._bruker_runs()[1]:
+            self._log(f'The run selection is not valid: {self._bruker_runs()[1]}')
+            self.set_status('The run selection is not valid. Correct it on the Advanced page.')
+            self._update_run_note()
+            return
+        if self._bruker is not None and self._geometry_error():
+            self._log(f'Detector geometry: {self._geometry_error()}')
+            self.set_status('The detector geometry is not complete. Correct it on the Advanced '
+                            'page.')
             self._update_run_note()
             return
         if self._vd is not None and self._recon_key == self._settings_key():
@@ -938,10 +1253,15 @@ class ReconstructGUI(ui.Shell):
         self._set_busy(True, 'Reconstructing...', cancellable=True)
         self._log(f'\n{"="*54}\nReconstructing {self._folder}')
         self._retire_worker()
-        self._worker = WorkerThread(self._do_reconstruct, self._folder, r,
-                                    self.dq.value(), self._bins(), nframes, corr, hot,
-                                    use_gpu, self._par, self.tabbin_chk.isChecked(),
-                                    self.axis_chk.isChecked())
+        if self._bruker is not None:
+            self._worker = WorkerThread(self._do_reconstruct_bruker, self._folder, r,
+                                        self.dq.value(), self._bins(), self._bruker_settings(),
+                                        self.corr_chk.isChecked(), hot, use_gpu)
+        else:
+            self._worker = WorkerThread(self._do_reconstruct, self._folder, r,
+                                        self.dq.value(), self._bins(), nframes, corr, hot,
+                                        use_gpu, self._par, self.tabbin_chk.isChecked(),
+                                        self.axis_chk.isChecked())
         self._worker.progress.connect(self._update_progress)
         self._worker.log_msg.connect(self._log)
         self._worker.finished.connect(self._on_recon_done)
@@ -972,6 +1292,18 @@ class ReconstructGUI(ui.Shell):
         vd = rawrecon.reconstruct_to_volumedata(vol, source_folder=folder,
                                             extra_meta=provenance)
         return vol, vd, info
+
+    def _do_reconstruct_bruker(self, folder, ranges, step, bins, settings, corrections,
+                               saturation, use_gpu):
+        """Bruker mode: all selected runs into one volume (`bruker.reconstruct_bruker`)."""
+        log = lambda m: QThread.currentThread()._emit_log(m)     # type: ignore[union-attr]
+        cb = QThread.currentThread()._emit_progress             # type: ignore[union-attr]
+        vol, info = bruker.reconstruct_bruker(
+            folder, ranges=ranges, step=step, bins=bins, corrections=corrections,
+            saturation=saturation, use_gpu=use_gpu, progress_callback=cb, log=log,
+            cancelled=lambda: self._cancel, **settings)
+        info['bragg_rms'] = rawrecon.bragg_registration_rms(vol)
+        return vol, bruker.bruker_volumedata(vol, info), info
 
     @staticmethod
     def _axis_text(info):
@@ -1009,7 +1341,12 @@ class ReconstructGUI(ui.Shell):
         self._log(f'\nReconstruction complete:')
         self._log(f'  {i["time_s"]:.1f} s  ({i["ms_per_frame"]:.1f} ms/frame, '
                   f'{"GPU" if i["gpu"] else "CPU"})')
-        self._log(f'  frame-1 index rms {i["index_rms"]:.4f} rlu ({i["index_inliers"]} inliers)')
+        if 'index_rms' in i:
+            self._log(f'  frame-1 index rms {i["index_rms"]:.4f} rlu '
+                      f'({i["index_inliers"]} inliers)')
+        else:
+            self._log(f'  runs {i["runs"]}; orientation {i["orientation"]}; geometry '
+                      f'{i["geometry_source"]}')
         self._log(f'  measured {i["measured_voxels"]:,}/{i["total_voxels"]:,} voxels '
                   f'({100*i["measured_voxels"]/i["total_voxels"]:.1f}%)  '
                   f'[unmeasured = NaN]')
@@ -1187,6 +1524,9 @@ class ReconstructGUI(ui.Shell):
     # ── frame tools ──
     def _frame_request(self):
         """Setup, uncorrected volume and options for the frame tools (GUI thread)."""
+        if self._bruker is not None:
+            raise ValueError('The frame tools need one rotation run with the CrysAlisPro '
+                             'geometry. They are not available for Bruker .sfrm runs.')
         setup = (self._info or {}).get('setup')
         if self._vd is None or setup is None:
             raise ValueError('Reconstruct a volume first. The frame tools use its frames.')
